@@ -14,11 +14,7 @@ enum L10n { static func string(_ k: String) -> String { k }; static func format(
 
 @main struct Check {
     static func main() {
-        // Pure regression checks (close-everything polling).
-        var n = 0
-        precondition(BottleStore.waitUntil(timeout: 1, step: 0.01) { n += 1; return n >= 3 })
-        precondition(!BottleStore.waitUntil(timeout: 0.05, step: 0.01) { false })
-        precondition(BottleStore.waitUntil(timeout: 0, step: 0.01) { true })
+        // Pure regression checks.
         let same = GameModeSafety.stillSame(["10:5", "11:6", "12:7", "bad"]) { [10: 5, 11: 99][$0] }
         precondition(same == [10], "pid reuse guard")
         precondition(GameModeSafety.startTime(getpid()) != nil && GameModeSafety.startTime(getpid()) == GameModeSafety.startTime(getpid()))
@@ -197,6 +193,88 @@ enum L10n { static func string(_ k: String) -> String { k }; static func format(
         precondition(read("variants/d3dmetal/wine/lib/wine/x86_64-windows/d3d12.dll") == "d3dm" && read("variants/d3dmetal/wine/lib/external/libd3dshared.dylib") == "dylib", "d3dmetal files")
         precondition(read("wine/lib/wine/x86_64-windows/d3d11.dll") == "stock", "pristine engine untouched")
         let path = CommandLine.arguments[1]
+        // Store governor roles, from real `ps` args seen on 2026-11-25.
+        let roles: [(String, StoreProcess)] = [
+            (#"C:\Program Files\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe -SaveToUserDir"#, .ui(steamMain: false)),
+            (#"C:/Program Files/Epic Games/Launcher/Engine/Binaries/Win64/EpicWebHelper.exe --type=renderer"#, .ui(steamMain: false)),
+            (#"./EpicOnlineServicesInstallHelper.exe --env=prod"#, .ui(steamMain: false)),
+            (#"C:\Program Files (x86)\Epic Games\Epic Online Services\EpicOnlineServicesUserHelper.exe"#, .ui(steamMain: false)),
+            (#"C:/Program Files/Epic Games/Launcher/Portal/Extras/EOSBootStrapper/EOSBootStrapper.exe"#, .ui(steamMain: false)),
+            (#"C:\Program Files\Epic Games\GTAV\PlayGTAV.exe"#, .game),
+            (#"C:\Program Files\Rockstar Games\Launcher\Launcher.exe"#, .game),
+            (#"du -sh /Volumes/SSD/x/drive_c/Program Files/Epic Games/GTAV"#, .other),
+            (#"C:\Program Files\Epic Games\DirectXRedist\DXSETUP.exe"#, .other),
+            (#"C:\Program Files (x86)\Steam\steamapps\common\Game\g.exe"#, .game),
+            (#"C:\Program Files (x86)\Steam\steam.exe -silent"#, .background),
+            ("/Users/x/Library/Application Support/Steam/steamapps/common/Game/Game.app/Contents/MacOS/Game", .other),
+            (#"C:\Program Files (x86)\Steam\bin\cef\cef.win7x64\steamwebhelper.exe -lang=en"#, .ui(steamMain: true)),
+            (#"C:\Program Files (x86)\Steam\bin\cef\cef.win7x64\steamwebhelper.exe --type=gpu-process"#, .ui(steamMain: false)),
+        ]
+        for (args, want) in roles { assert(StoreProcess.role(of: args) == want, "\(args) -> \(StoreProcess.role(of: args))") }
+        // Fortnite (bring your own IPA): profile parsing from a fixture, never the real app.
+        func profile(_ expires: Date, patched: Bool) -> Data {
+            var ent: [String: Any] = ["application-identifier": "X.com.epicgames.FortniteGame"]
+            if patched { ent["com.apple.developer.kernel.increased-memory-limit"] = true; ent["com.apple.developer.kernel.extended-virtual-addressing"] = true }
+            let xml = try! PropertyListSerialization.data(fromPropertyList: ["ExpirationDate": expires, "Entitlements": ent], format: .xml, options: 0)
+            return Data([0x30, 0x82, 0x3c, 0x00]) + xml + Data([0xa0, 0x82, 0x00])  // CMS bytes around it
+        }
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let in5 = now.addingTimeInterval(5 * 86_400)
+        assert(FortniteApp.signing(profile: profile(in5, patched: true)) == .init(expires: in5, memoryPatched: true))
+        assert(FortniteApp.signing(profile: Data("junk".utf8)) == nil)
+        assert(FortniteApp.status(FortniteApp.signing(profile: profile(in5, patched: true)), now: now) == .ready)
+        assert(FortniteApp.status(FortniteApp.signing(profile: profile(in5, patched: false)), now: now) == .needsPatch)
+        assert(FortniteApp.status(.init(expires: now.addingTimeInterval(3600), memoryPatched: true), now: now) == .expiresSoon)
+        assert(FortniteApp.status(.init(expires: now.addingTimeInterval(-1), memoryPatched: false), now: now) == .expired)
+        assert(FortniteApp.status(nil, now: now) == .unreadable)
+        // Never kill a bottle with Epic or Steam open (a kill signed the user out of Epic, 2026-11-25).
+        // `line` is what `pgrep -lf` shows: args plus Wine's environment with the bottle path.
+        let epic = #"C:\Program Files\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe"#
+        let epicLine = epic + " DYLD_FALLBACK_LIBRARY_PATH=/Users/x/Applications/Sikarugir/Epic Games.app/Contents/Frameworks/moltenvkcx"
+        assert(StoreProcess.keepsBottleOpen(args: epic, line: epicLine, bottle: "Epic Games"))
+        assert(!StoreProcess.keepsBottleOpen(args: epic, line: epicLine, bottle: "Steam"), "Epic in another bottle")
+        assert(StoreProcess.keepsBottleOpen(args: epic, line: epic, bottle: "Steam"), "unknown bottle: fail closed")
+        assert(StoreProcess.keepsBottleOpen(args: epic, line: "", bottle: nil))
+        let ext = #"C:\Program Files (x86)\Steam\steam.exe"# + " WINEPREFIX=/Volumes/SSD/Steamy Bottles/Steam.app/Contents/SharedSupport/prefix"
+        assert(StoreProcess.keepsBottleOpen(args: #"C:\Program Files (x86)\Steam\steam.exe"#, line: ext, bottle: "Steam"))
+        let services = #"C:\windows\system32\services.exe"#
+        assert(!StoreProcess.keepsBottleOpen(args: services, line: services + " DYLD_FALLBACK_LIBRARY_PATH=/Users/x/Applications/Sikarugir/Epic Games.app/x", bottle: "Epic Games"))
+        assert(!StoreProcess.keepsBottleOpen(args: #"C:\Program Files\Epic Games\GTAV\PlayGTAV.exe"#, line: "", bottle: "Epic Games"), "a game alone is not the store")
+        // Every bottle kill in the Swift code goes through killBottle, and quitting never offers Close
+        // Everything with a store open. setup.sh only stops the Steam bottle and skips other bottles' processes.
+        let setupSrc = (try? String(contentsOfFile: CommandLine.arguments[2].replacingOccurrences(of: "MacSteamSetupApp.swift", with: "Resources/setup.sh"), encoding: .utf8)) ?? ""
+        assert(setupSrc.contains(#"WRAPPER="$HOME/Applications/Sikarugir/Steam.app""#) && setupSrc.contains(#"&& "$line" != *"Applications/Sikarugir/Steam.app/"* && "$line" != *"$app/"* ]] && continue"#), "setup.sh must skip other bottles")
+        let killSrc = (try? String(contentsOfFile: CommandLine.arguments[3], encoding: .utf8)) ?? ""
+        let appSrc = (try? String(contentsOfFile: CommandLine.arguments[2], encoding: .utf8)) ?? ""
+        assert(killSrc.components(separatedBy: #"["WSS-wineserverkill"]"#).count == 2, "WSS-wineserverkill outside killBottle")
+        assert(!appSrc.contains("WSS-wineserverkill") && !killSrc.contains("func pkill("))
+        if let guardAt = killSrc.range(of: "StoreProcess.storeOpen(in: bottle.name)"),
+           let killAt = killSrc.range(of: #"launcher(bottle, ["WSS-wineserverkill"]"#) {
+            assert(guardAt.lowerBound < killAt.lowerBound, "store check must come before the kill")
+        } else { assertionFailure("killBottle guard missing") }
+        if let quitGuard = appSrc.range(of: "StoreProcess.storeOpen(in: nil)"),
+           let closeAll = appSrc.range(of: "closeAllWindowsProgramsDetached()") {
+            assert(quitGuard.lowerBound < closeAll.lowerBound, "quit must check Epic/Steam first")
+        } else { assertionFailure("quit guard missing") }
+        // Epic catalog cache: FolderName per item, unsafe names dropped.
+        let cat = #"[{"customAttributes":{"FolderName":{"value":"GTAV"}}},{"customAttributes":{"FolderName":{"value":"../x"}}},{"customAttributes":{}},{"customAttributes":{"FolderName":{"value":"GTAV"}}}]"#
+        assert(BottleStore.epicFolderNames(catcache: Data(Data(cat.utf8).base64EncodedString().utf8)) == ["GTAV"])
+        assert(BottleStore.epicFolderNames(catcache: Data("junk".utf8)).isEmpty)
+        do {  // prepareEpicFolders on a fake bottle: game folder made, CEF GPU cvar added once
+            let fake = Bottle(url: FileManager.default.temporaryDirectory.appendingPathComponent("epic_check_\(getpid()).app"))
+            let epic = fake.driveC.appendingPathComponent("Program Files/Epic Games")
+            let ini = epic.appendingPathComponent("Launcher/Portal/Config/DefaultEngine.ini")
+            let cache = fake.driveC.appendingPathComponent("ProgramData/Epic/EpicGamesLauncher/Data/Catalog/catcache.bin")
+            try! FileManager.default.createDirectory(at: ini.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try! FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try! "[Core.System]\r\n".write(to: ini, atomically: true, encoding: .utf8)
+            try! Data(Data(cat.utf8).base64EncodedString().utf8).write(to: cache)
+            BottleStore.prepareEpicFolders(fake); BottleStore.prepareEpicFolders(fake)
+            let text = try! String(contentsOf: ini, encoding: .utf8)
+            assert(text.components(separatedBy: "r.CEFGPUAcceleration=0").count == 2, text)
+            assert(FileManager.default.fileExists(atPath: epic.appendingPathComponent("GTAV").path))
+            try? FileManager.default.removeItem(at: fake.url)
+        }
         guard FileManager.default.fileExists(atPath: path) else { print("SKIP: no bottle at \(path)"); return }
         let root = URL(fileURLWithPath: path)
         let bottle = Bottle(url: root)

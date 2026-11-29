@@ -708,6 +708,48 @@ struct GameCoverCard: View {
     }
 }
 
+/// Fortnite for iOS from /Applications (the user's own sideloaded IPA): Play, plus what to redo
+/// when the 7-day signature runs out. Shown only when the app is there.
+struct FortniteCard: View {
+    let signing: FortniteApp.Signing?
+
+    private var status: FortniteApp.Status { FortniteApp.status(signing) }
+    private var until: String { signing.map { $0.expires.formatted(date: .abbreviated, time: .shortened) } ?? "" }
+
+    private var note: (text: String, color: Color) {
+        switch status {
+        case .ready: return ("Signature valid until \(until).", .secondary)
+        case .expiresSoon: return ("Signature runs out \(until). Re-sign it soon (steps below).", .orange)
+        case .needsPatch: return ("Memory patch missing: Fortnite closes after ~2 s without it. Do step 2 below.", .orange)
+        case .expired: return ("Signature ran out \(until). Fortnite won't open until you redo the steps below.", .red)
+        case .unreadable: return ("WYNIX can't read Fortnite's signature. Redo the steps below.", .red)
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 16) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: FortniteApp.url.path))
+                .resizable().frame(width: 64, height: 64)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Fortnite").font(.app(.headline))
+                Text(note.text).font(.app(.callout)).foregroundStyle(note.color)
+                if status != .ready {
+                    Text("Every 7 days, in this order:\n1. Re-sign your Fortnite IPA with Sideloadly.\n2. Open FnMacAssistant and apply its memory patch to Fortnite.\nThen press Play.")
+                        .font(.app(.caption)).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Button("Play") { NSWorkspace.shared.openApplication(at: FortniteApp.url, configuration: .init()) }
+                .buttonStyle(.borderedProminent).tint(.wynixFill)
+                .disabled(status == .expired)
+                .help(status == .expired ? "The signature ran out: re-sign Fortnite first" : "Open Fortnite")
+        }
+        .padding(14)
+        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.bottom, 18)
+    }
+}
+
 struct GameLibraryView: View {
     @ObservedObject var model: InstallerModel
     @ObservedObject var store: BottleStore
@@ -721,6 +763,7 @@ struct GameLibraryView: View {
     @State private var pendingAPI: GameAPI = .unknown
     @State private var benchGame: (name: String, since: Date)?
     @State private var benchWatch: Task<Void, Never>?
+    @State private var fortnite: FortniteApp.Signing?? // nil: not installed
 
     private var steamBottle: Bottle? { store.bottles.first { $0.isSteam } }
 
@@ -857,6 +900,8 @@ struct GameLibraryView: View {
             .tint(.primary)  // header buttons stay neutral; color comes from the game art
             .padding(.bottom, 22)
 
+            if let signing = fortnite { FortniteCard(signing: signing) }
+
             if model.state == .checking {
                 Spacer()
                 ProgressView(L10n.string("games.loading"))
@@ -925,6 +970,7 @@ struct GameLibraryView: View {
         }
         .onAppear {
             if model.state == .ready { model.loadGames() }
+            fortnite = FortniteApp.isInstalled ? .some(FortniteApp.signing()) : nil
         }
         .alert(pendingPlay.map { L10n.format("play.profile.title", $0.name) } ?? "", isPresented: Binding(
             get: { pendingPlay != nil }, set: { if !$0 { pendingPlay = nil } }
@@ -1105,7 +1151,7 @@ enum Prewarm {
 
     static func appHidden() {
         hiddenTask?.cancel()
-        let item = DispatchWorkItem { stopIfStarted(wait: false) }
+        let item = DispatchWorkItem { if !StoreProcess.storeOpen(in: "Steam") { stopIfStarted(wait: false) } }
         hiddenTask = item
         DispatchQueue.main.asyncAfter(deadline: .now() + hiddenLimit, execute: item)
     }
@@ -1129,7 +1175,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         var closeAll = false
-        if BottleStore.windowsProgramsRunning {
+        let storeOpen = StoreProcess.storeOpen(in: nil)
+        if storeOpen {
+            // Killing Epic or Steam signs the user out: never offer Close Everything while one is open.
+            let alert = NSAlert()
+            alert.messageText = "Epic Games or Steam is still open"
+            alert.informativeText = "WYNIX will quit and leave Windows programs running. To close Epic or Steam, quit it from its own menu (Epic: File > Exit, Steam: Steam > Exit) so it keeps you signed in."
+            alert.addButton(withTitle: "Quit WYNIX")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() != .alertFirstButtonReturn { return .terminateCancel }
+        } else if BottleStore.windowsProgramsRunning {
             let alert = NSAlert()
             alert.messageText = "Close Steam and Windows apps too?"
             alert.informativeText = "Steam or other Windows programs are still running in the background. Close everything, or keep them running after WYNIX quits?"
@@ -1144,7 +1199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Stopping Wine can take many seconds. Run the cleanup as its own process, which outlives
         // WYNIX: the app quits at once (no beachball) and the cleanup can never be cut short.
-        Prewarm.stopIfStarted(wait: false)
+        if !storeOpen { Prewarm.stopIfStarted(wait: false) }  // prewarm-stop kills the Steam bottle
         if closeAll { BottleStore.closeAllWindowsProgramsDetached() }
         return .terminateNow
     }

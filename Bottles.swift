@@ -44,6 +44,81 @@ struct Bottle: Identifiable, Hashable {
     }
 }
 
+/// What a Wine process is to the store governor (SteamGovernor in Home.swift), from its `ps` args.
+/// Steam.exe (downloads, unpacking) lives on the efficiency cores; store UIs and Epic stay normal
+/// unless a game runs.
+enum StoreProcess: Equatable {
+    case game, background, ui(steamMain: Bool), other
+
+    static func role(of rawArgs: String) -> StoreProcess {
+        if rawArgs.lowercased().contains("steamapps\\common\\") { return .game }  // Windows path only: native Mac games don't count
+        let args = rawArgs.lowercased().replacingOccurrences(of: "/", with: "\\")
+        // Games: Steam library, Epic installs (not the launcher itself), Rockstar (GTA's launcher starts the game).
+        if args.contains("\\rockstar games\\"), args.contains(".exe") { return .game }
+        if args.contains("\\epic games\\"), args.contains(".exe"), !args.contains("\\epic games\\launcher\\"),
+           !args.contains("\\epic games\\epic online services\\"), !args.contains("redist\\") { return .game }
+        if args.contains("\\steam.exe") { return .background }
+        if args.contains("steamwebhelper.exe") { return .ui(steamMain: !args.contains("--type=")) }
+        if args.contains("steamservice.exe") { return .ui(steamMain: false) }
+        // Epic: never background. EpicOnlineServicesInstallHelper does the downloading, and in the
+        // background band a GTA V download fell from ~1 MB/s to 0 (measured 2026-11-25). All of Epic
+        // steps aside only while a game runs.
+        if args.contains("\\epicgameslauncher.exe") || args.contains("epiconlineservices")
+            || args.contains("eosoverlayrenderer") || args.contains("eosbootstrapper")
+            || args.contains("epicwebhelper.exe") { return .ui(steamMain: false) }
+        return .other
+    }
+
+    /// True when a process is Epic or Steam open in the bottle named `bottle` (nil = any bottle).
+    /// `args` is its `ps` args (for the role); `line` is its `pgrep -lf` line, which also shows
+    /// Wine's environment with the bottle path. A store process whose bottle can't be told
+    /// counts as open everywhere: killing Epic signed the user out (2026-11-25).
+    static func keepsBottleOpen(args: String, line: String, bottle: String?) -> Bool {
+        switch role(of: args) { case .background, .ui: break; default: return false }
+        guard let bottle else { return true }
+        let l = line.lowercased(), n = bottle.lowercased()
+        if l.contains("sikarugir/\(n).app/") || l.contains("steamy bottles/\(n).app/") { return true }
+        return !l.contains("sikarugir/") && !l.contains("steamy bottles/")
+    }
+
+    /// Live check: Epic or Steam open in the bottle named `bottle` (nil = any bottle).
+    static func storeOpen(in bottle: String?) -> Bool {
+        func output(_ tool: String, _ args: [String]) -> String {
+            let p = Process(), out = Pipe()
+            p.executableURL = URL(fileURLWithPath: tool); p.arguments = args
+            p.standardOutput = out; p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { return "" }
+            let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            p.waitUntilExit()
+            return text
+        }
+        func byPID(_ text: String) -> [String: String] {
+            var map: [String: String] = [:]
+            for line in text.split(separator: "\n") {
+                let parts = line.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
+                if parts.count == 2 { map[String(parts[0])] = String(parts[1]) }
+            }
+            return map
+        }
+        let full = byPID(output("/usr/bin/pgrep", ["-lf", "."]))
+        return byPID(output("/bin/ps", ["-axo", "pid=,args="])).contains { pid, args in
+            var line = full[pid] ?? ""
+            // Some Epic helpers (EOSOverlayRenderer) show no environment: their working folder names the bottle.
+            let l = line.lowercased()
+            if bottle != nil, !l.contains("sikarugir/"), !l.contains("steamy bottles/"),
+               keepsBottleOpen(args: args, line: line, bottle: nil) {
+                line += " " + output("/usr/sbin/lsof", ["-a", "-d", "cwd", "-p", pid, "-Fn"])
+            }
+            return keepsBottleOpen(args: args, line: line, bottle: bottle)
+        }
+    }
+}
+
+struct ExternalDriveMapping {
+    let volumeName: String
+    let letter: String
+}
+
 struct WinProgram: Identifiable, Hashable, Codable {
     var name: String
     var path: String
@@ -741,23 +816,8 @@ final class BottleStore: ObservableObject {
         }
     }
 
-    /// Closes Steam and every program running in any bottle (used when Steamy quits).
-    nonisolated static func closeAllWindowsPrograms() {
-        if let script = Bundle.main.path(forResource: "setup", ofType: "sh") {
-            let stop = Process()
-            stop.executableURL = URL(fileURLWithPath: "/bin/bash")
-            stop.arguments = [script, "stop"]
-            stop.environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "USER": NSUserName()]
-            try? stop.run()
-            stop.waitUntilExit()
-        }
-        // TERM first so wineserver saves the registry; KILL only leftovers after ~5 s.
-        pkill("-TERM")
-        _ = waitUntil(timeout: 5, step: 0.25) { !windowsProgramsRunning }
-        pkill("-KILL")
-    }
-
-    /// Same as closeAllWindowsPrograms, in a separate bash process that keeps running after WYNIX quits.
+    /// Closes Steam and every program running in any bottle, in a separate bash process that keeps
+    /// running after WYNIX quits. The quit dialog only offers it while no Epic or Steam is open.
     nonisolated static func closeAllWindowsProgramsDetached() {
         guard let script = Bundle.main.path(forResource: "setup", ofType: "sh") else { return }
         let pattern = "Applications/Sikarugir/|Steamy Bottles/"
@@ -771,25 +831,6 @@ final class BottleStore: ObservableObject {
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
         try? task.run()
-    }
-
-    nonisolated static func pkill(_ signal: String) {
-        let kill = Process()
-        kill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        kill.arguments = [signal, "-f", "Applications/Sikarugir/|Steamy Bottles/"]
-        try? kill.run()
-        kill.waitUntilExit()
-    }
-
-    /// Polls `done` every `step` seconds up to `timeout`; true if it became true.
-    nonisolated static func waitUntil(timeout: Double, step: Double, _ done: () -> Bool) -> Bool {
-        var waited = 0.0
-        while !done() {
-            if waited >= timeout { return false }
-            Thread.sleep(forTimeInterval: step)
-            waited += step
-        }
-        return true
     }
 
     /// True while any Wine process from a bottle is running.
@@ -811,13 +852,39 @@ final class BottleStore: ObservableObject {
         return false
     }
 
+    /// The only way WYNIX stops a bottle (`WSS-wineserverkill`). With Epic or Steam open in it,
+    /// a kill signs the user out, so it refuses (implicit kills: engine switch, move, rename,
+    /// trash) or asks first (`explicit`: Force Quit, Something Not Working, Repair Steam Login).
+    /// `then` runs only when the kill ran.
+    func killBottle(_ bottle: Bottle, explicit: Bool = false, then: ((Int32, String) -> Void)? = nil) {
+        if StoreProcess.storeOpen(in: bottle.name) {
+            let message = "Epic Games or Steam is open in \(bottle.name). Quit it from its own menu first (Epic: File > Exit, Steam: Steam > Exit) so it keeps you signed in."
+            activity = nil
+            guard explicit else { alertMessage = message + " Then try again."; return }
+            let alert = NSAlert()
+            alert.messageText = "Force quit \(bottle.name)?"
+            alert.informativeText = message + " Force quitting now may sign you out and stop downloads."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Force Quit Anyway")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
+        launcher(bottle, ["WSS-wineserverkill"], completion: then)
+    }
+
     func launcher(_ bottle: Bottle, _ arguments: [String], completion: ((Int32, String) -> Void)? = nil) {
         guard bottleExists(bottle) else {
             completion?(-1, "")  // callers set `activity` and clear it in completion
             return
         }
+        _ = externalDriveMapping(for: bottle)
         removeAppleHUD(bottle)
         Self.ensureUserFolders(bottle)
+        Self.prepareEpicFolders(bottle)
+        try? FileManager.default.createDirectory(
+            at: bottle.driveC.appendingPathComponent("Games", isDirectory: true),
+            withIntermediateDirectories: true
+        )
         // macOS Game Mode: top CPU/GPU priority and fewer background tasks while the game is fullscreen.
         if (plistDictionary(bottle)["LSSupportsGameMode"] as? Bool) != true {
             setPlist(bottle, ["LSSupportsGameMode": true, "LSApplicationCategoryType": "public.app-category.games"])
@@ -1120,7 +1187,7 @@ final class BottleStore: ObservableObject {
             .map { URL(fileURLWithPath: $0).standardizedFileURL.path }
         guard engine != self.engine(of: bottle) || (target != nil && current != target?.standardizedFileURL.path) else { completion?(); return }
         activity = "Switching \(bottle.name) to \(engine.title)…"
-        launcher(bottle, ["WSS-wineserverkill"]) { [weak self] _, _ in
+        killBottle(bottle) { [weak self] _, _ in
             guard let self else { return }
             let fm = FileManager.default
             let wine = self.wineDir(bottle)
@@ -1319,7 +1386,7 @@ final class BottleStore: ObservableObject {
 
     /// Clears Steam's web cache, which fixes a blank or broken login window.
     func repairSteamLogin(_ bottle: Bottle) {
-        launcher(bottle, ["WSS-wineserverkill"]) { [weak self] _, _ in
+        killBottle(bottle, explicit: true) { [weak self] _, _ in
             let users = bottle.driveC.appendingPathComponent("users")
             for user in (try? FileManager.default.contentsOfDirectory(atPath: users.path)) ?? [] {
                 try? FileManager.default.removeItem(at: users.appendingPathComponent("\(user)/AppData/Local/Steam/htmlcache"))
@@ -1488,6 +1555,41 @@ final class BottleStore: ObservableObject {
         }
     }
 
+    /// Epic checks each game's install folder with a helper process (-commandlet=prepareinstalldir)
+    /// whose "ready" reply never reaches the launcher under Wine, so every Install ended in DP-06.
+    /// When the folder already exists Epic logs "Directory already setup" and skips the helper.
+    /// The folder names come from Epic's own catalog cache (the user's library), refreshed each launch.
+    /// ponytail: only covers the default location; a custom install path still needs its folder.
+    static func prepareEpicFolders(_ bottle: Bottle) {
+        let root = bottle.driveC.appendingPathComponent("Program Files/Epic Games", isDirectory: true)
+        let cache = bottle.driveC.appendingPathComponent("ProgramData/Epic/EpicGamesLauncher/Data/Catalog/catcache.bin")
+        guard FileManager.default.fileExists(atPath: root.path) else { return }
+        // CEF's GPU process dies under Wine and the store window goes black ("trouble reconnecting").
+        // Epic deletes the user Engine.ini on start, so the cvar goes in the launcher's own config;
+        // re-added every launch because a launcher self-update replaces that file.
+        let config = root.appendingPathComponent("Launcher/Portal/Config/DefaultEngine.ini")
+        if let text = try? String(contentsOf: config, encoding: .utf8), !text.contains("r.CEFGPUAcceleration") {
+            try? (text + "\r\n[ConsoleVariables]\r\nr.CEFGPUAcceleration=0\r\n").write(to: config, atomically: true, encoding: .utf8)
+        }
+        guard let data = try? Data(contentsOf: cache) else { return }
+        for name in epicFolderNames(catcache: data) {
+            try? FileManager.default.createDirectory(at: root.appendingPathComponent(name, isDirectory: true),
+                                                     withIntermediateDirectories: false)
+        }
+    }
+
+    /// FolderName of every catalog item in catcache.bin (base64 JSON array), unsafe names dropped.
+    nonisolated static func epicFolderNames(catcache: Data) -> [String] {
+        guard let decoded = Data(base64Encoded: catcache, options: .ignoreUnknownCharacters),
+              let items = try? JSONSerialization.jsonObject(with: decoded) as? [[String: Any]] else { return [] }
+        let names = items.compactMap { item -> String? in
+            let attrs = item["customAttributes"] as? [String: Any]
+            return (attrs?["FolderName"] as? [String: Any])?["value"] as? String
+        }
+        let bad = CharacterSet(charactersIn: "/\\:*?\"<>|")
+        return Set(names).filter { !$0.isEmpty && $0 != "." && $0 != ".." && $0.rangeOfCharacter(from: bad) == nil }.sorted()
+    }
+
     static func ensureUserFolders(_ bottle: Bottle) {
         let users = bottle.driveC.appendingPathComponent("users")
         let fm = FileManager.default
@@ -1606,7 +1708,7 @@ final class BottleStore: ObservableObject {
     // MARK: Steamy Boost
     //
     // DirectX 11 games render at a lower resolution (1600x900) and DXMT upscales the output to
-    // the screen with Apple's MetalFX, plus Metal-paced frames at a steady 60 FPS. Uses DXMT's
+    // the screen with Apple's MetalFX, with no FPS cap. Uses DXMT's
     // own options: https://github.com/3Shain/dxmt/blob/main/docs/CUSTOMIZATION.md
 
     static let boostRenderWidth = 1600.0
@@ -1795,7 +1897,7 @@ final class BottleStore: ObservableObject {
     func rename(_ bottle: Bottle, to name: String) {
         guard !bottle.isSteam, isValidBottleName(name) else { alertMessage = L10n.string("bottle.invalidName"); return }
         let target = Self.root.appendingPathComponent(name + ".app")
-        launcher(bottle, ["WSS-wineserverkill"]) { [weak self] _, _ in
+        killBottle(bottle) { [weak self] _, _ in
             do {
                 if let real = Self.storedURL(of: bottle) {
                     let renamed = real.deletingLastPathComponent().appendingPathComponent(name + ".app")
@@ -1853,7 +1955,7 @@ final class BottleStore: ObservableObject {
 
     func trash(_ bottle: Bottle, completion: @escaping () -> Void) {
         guard !bottle.isSteam else { return }
-        launcher(bottle, ["WSS-wineserverkill"]) { [weak self] _, _ in
+        killBottle(bottle) { [weak self] _, _ in
             NSWorkspace.shared.recycle([bottle.url] + [Self.storedURL(of: bottle)].compactMap { $0 }) { _, error in
                 DispatchQueue.main.async {
                     if let error { self?.alertMessage = error.localizedDescription }
@@ -1901,6 +2003,43 @@ final class BottleStore: ObservableObject {
         return volume?.appendingPathComponent("Steamy Bottles")
     }
 
+    /// Expose an externally stored bottle's volume as a normal Windows drive. Wine's Z: is the
+    /// host filesystem root, which makes paths such as Z:\\Volumes\\SSD look like protected
+    /// system paths to Windows installers. A dedicated drive letter gives Epic a writable root.
+    func externalDriveMapping(for bottle: Bottle) -> ExternalDriveMapping? {
+        let location = (Self.storedURL(of: bottle) ?? bottle.url).standardizedFileURL
+        let components = location.pathComponents
+        guard components.count > 2, components[1] == "Volumes" else { return nil }
+        let volume = URL(fileURLWithPath: "/Volumes/\(components[2])", isDirectory: true)
+        guard (try? volume.resourceValues(forKeys: [.volumeIsInternalKey]).volumeIsInternal) == false else { return nil }
+
+        let fm = FileManager.default
+        let dosdevices = bottle.prefix.appendingPathComponent("dosdevices", isDirectory: true)
+        let letters = Array("defghijklmnopqrstuvwxy")
+        for letter in letters {
+            let link = dosdevices.appendingPathComponent("\(letter):")
+            guard let target = try? fm.destinationOfSymbolicLink(atPath: link.path) else { continue }
+            let targetURL = URL(fileURLWithPath: target, relativeTo: link.deletingLastPathComponent()).standardizedFileURL
+            if targetURL.path == volume.standardizedFileURL.path {
+                return ExternalDriveMapping(volumeName: volume.lastPathComponent, letter: String(letter).uppercased())
+            }
+        }
+
+        for letter in letters {
+            let link = dosdevices.appendingPathComponent("\(letter):")
+            if fm.fileExists(atPath: link.path) || (try? fm.destinationOfSymbolicLink(atPath: link.path)) != nil { continue }
+            do {
+                try fm.createSymbolicLink(at: link, withDestinationURL: volume)
+                return ExternalDriveMapping(volumeName: volume.lastPathComponent, letter: String(letter).uppercased())
+            } catch {
+                alertMessage = "Could not connect \(volume.lastPathComponent) to Windows: \(error.localizedDescription)"
+                return nil
+            }
+        }
+        alertMessage = "Could not connect \(volume.lastPathComponent) to Windows: no free drive letter is available."
+        return nil
+    }
+
     /// Where a linked bottle really lives (nil when it is stored in ~/Applications/Sikarugir).
     nonisolated static func storedURL(of bottle: Bottle) -> URL? {
         guard let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: bottle.url.path) else { return nil }
@@ -1913,7 +2052,7 @@ final class BottleStore: ObservableObject {
         let destination = (dir ?? Self.root).appendingPathComponent(bottle.name + ".app")
         guard current.standardizedFileURL != destination.standardizedFileURL else { return }
         activity = "Moving \(bottle.name) to \(dir == nil ? "This Mac" : dir!.deletingLastPathComponent().lastPathComponent)…"
-        launcher(bottle, ["WSS-wineserverkill"]) { [weak self] _, _ in
+        killBottle(bottle) { [weak self] _, _ in
             Task.detached {
                 let fm = FileManager.default
                 var failure: String?
@@ -1963,6 +2102,7 @@ struct BottleView: View {
     let onDeleted: () -> Void
 
     @State private var windowsVersion = "…"
+    @State private var externalDrive: ExternalDriveMapping?
     @State private var openingID: String?
     @State private var pendingLaunch: WinProgram?
     @State private var renaming: WinProgram?
@@ -2010,6 +2150,21 @@ struct BottleView: View {
                 }
                 .padding(.bottom, 14)
                 Divider()
+
+                if let externalDrive {
+                    Label {
+                        Text("This bottle is on \(externalDrive.volumeName). C: is on this SSD too. Use C:\\Games to avoid Program Files permission errors, or \(externalDrive.letter):\\Games for a separate folder.")
+                    } icon: {
+                        Image(systemName: "externaldrive.fill")
+                    }
+                    .font(.app(.callout))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 12)
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 9))
+                    .padding(.top, 12)
+                }
 
                 if programs.isEmpty && !store.scanning.contains(bottle.id) {
                     ContentUnavailableView {
@@ -2082,6 +2237,7 @@ struct BottleView: View {
             Text("\(bottle.name) isn't optimized yet. Optimizing gives better performance and takes a second.")
         }
         .onAppear {
+            externalDrive = store.externalDriveMapping(for: bottle)
             store.scanPrograms(bottle)
             let b = bottle
             Task.detached {
@@ -2221,7 +2377,7 @@ struct BottleSidePanel: View {
                     PanelButton("Task Manager", icon: "chart.bar.doc.horizontal") { store.launcher(bottle, ["WSS-taskmgr"]) }
                     PanelButton("Uninstall Programs", icon: "trash.square") { store.launcher(bottle, ["WSS-uninstaller"]) }
                     PanelButton("Simulate Reboot", icon: "arrow.clockwise") { store.launcher(bottle, ["WSS-wineboot"]) }
-                    PanelButton("Force Quit Bottle", icon: "xmark.octagon") { store.launcher(bottle, ["WSS-wineserverkill"]) }
+                    PanelButton("Force Quit Bottle", icon: "xmark.octagon") { store.killBottle(bottle, explicit: true) }
                     PanelButton("Refresh Applications", icon: "arrow.triangle.2.circlepath") { store.scanPrograms(bottle) }
                     if bottle.isSteam {
                         PanelButton("Repair Steam Login Screen", icon: "wrench.and.screwdriver") { store.repairSteamLogin(bottle) }
@@ -2440,7 +2596,7 @@ struct BottleSidePanel: View {
             }
             BigActionButton(title: "Something Not Working?", detail: "Closes everything in this space and starts it again",
                             icon: "wrench.and.screwdriver.fill", tint: .orange) {
-                store.launcher(bottle, ["WSS-wineserverkill"]) { _, _ in store.launcher(bottle, ["WSS-wineboot"]) }
+                store.killBottle(bottle, explicit: true) { _, _ in store.launcher(bottle, ["WSS-wineboot"]) }
             }
             BigActionButton(title: "Open Files", detail: "See this space's Windows files in Finder",
                             icon: "folder.fill", tint: .gray) {
@@ -3156,5 +3312,46 @@ enum GameProcess {
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         return String(decoding: data, as: UTF8.self).contains(marker)
+    }
+}
+
+/// Fortnite for iOS that the user sideloaded on their own (Sideloadly, then FnMacAssistant's memory
+/// patch). WYNIX only finds it, opens it and reads its signature; it never ships, downloads or
+/// changes the app.
+enum FortniteApp {
+    static let url = URL(fileURLWithPath: "/Applications/Fortnite.app")
+    static var isInstalled: Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    struct Signing: Equatable {
+        let expires: Date
+        /// FnMacAssistant adds both to the profile; without them Fortnite closes after ~2 s.
+        let memoryPatched: Bool
+    }
+
+    enum Status: Equatable { case unreadable, expired, expiresSoon, needsPatch, ready }
+
+    /// `embedded.mobileprovision` is signed CMS with a plain XML plist inside.
+    static func signing(profile data: Data) -> Signing? {
+        guard let start = data.range(of: Data("<?xml".utf8)),
+              let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex),
+              let plist = try? PropertyListSerialization.propertyList(from: data[start.lowerBound..<end.upperBound], format: nil) as? [String: Any],
+              let expires = plist["ExpirationDate"] as? Date else { return nil }
+        let entitlements = plist["Entitlements"] as? [String: Any] ?? [:]
+        let patched = entitlements["com.apple.developer.kernel.increased-memory-limit"] != nil
+            && entitlements["com.apple.developer.kernel.extended-virtual-addressing"] != nil
+        return Signing(expires: expires, memoryPatched: patched)
+    }
+
+    /// Read only. iOS apps on a Mac keep the real bundle behind `WrappedBundle`.
+    static func signing(app: URL = url) -> Signing? {
+        (try? Data(contentsOf: app.appendingPathComponent("WrappedBundle/embedded.mobileprovision"))).flatMap { signing(profile: $0) }
+    }
+
+    /// Free signatures last 7 days; warn the last 2.
+    static func status(_ signing: Signing?, now: Date = Date()) -> Status {
+        guard let signing else { return .unreadable }
+        if signing.expires <= now { return .expired }
+        if !signing.memoryPatched { return .needsPatch }
+        return signing.expires.timeIntervalSince(now) < 2 * 86_400 ? .expiresSoon : .ready
     }
 }

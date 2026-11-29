@@ -692,7 +692,7 @@ struct SettingsView: View {
                 HelpItem("Install from File", "Runs any Windows installer (.exe or .msi), games or not. The program shows up in the bottle and in ~/Applications like a Mac app.")
                 HelpItem("New Bottle", "Makes a separate setup. Use it when one game needs different graphics settings than the others.")
                 HelpItem("Optimize", "Applies the best settings to your bottles in one click: frame cap and Mac shortcuts. Play also does this for each game.")
-                HelpItem("Boost", "Pick a lower resolution in the game (1280×720 or 1600×900, your screen's shape) and MetalFX sharpens it up to 1080p. Play picks the right mode for each game; DirectX 12 games are capped at 60 FPS.")
+                HelpItem("Boost", "Pick a lower resolution in the game (1280×720 or 1600×900, your screen's shape) and MetalFX sharpens it up to 1080p. Play picks the right mode for each game. No FPS cap: turn on 'Limit display to 60 Hz' in Settings for a cooler Mac.")
                 HelpItem("Graphics layer", "Play picks it for you. If a game crashes or looks wrong, turn on D3DMetal 3.0 (compatibility) in the bottle's options.")
                 HelpItem("Privacy", "When WYNIX checks for updates it sends a random install ID and the app version. Nothing else: no name, no email, no games list. It only lets us count how many people use WYNIX.")
                 HelpItem("Something not working?", "Open the bottle and press Something Not Working. It closes everything in that bottle and restarts it. Games with kernel anti-cheat (Valorant, Fortnite, many shooters) won't run.")
@@ -850,7 +850,7 @@ final class GameModeBooster {
     }
 }
 
-/// Keeps Steam out of the game's way. Every 5 s while WYNIX runs:
+/// Keeps Steam and Epic out of the game's way (roles: `StoreProcess` in Bottles.swift). Every 5 s while WYNIX runs:
 /// - Steam.exe (downloads, unpacking, updates) always runs in the background band: macOS keeps it
 ///   on the efficiency cores, so a download no longer heats the Mac (it finishes a bit slower).
 /// - While a game runs, Steam's UI and service join it, so the game gets the performance cores.
@@ -883,15 +883,14 @@ enum SteamGovernor {
         var client: [pid_t] = [], helpers: [pid_t] = [], games: [pid_t] = []
         var mainHelper: pid_t?
         var gameRunning = false
-        for line in output.lowercased().split(separator: "\n") {
+        for line in output.split(separator: "\n") {
             let parts = line.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
             guard parts.count == 2, let pid = pid_t(parts[0]) else { continue }
-            let args = parts[1]
-            if args.contains("steamapps\\common\\") { gameRunning = true; games.append(pid) }
-            else if args.contains("\\steam.exe") { client.append(pid) }
-            else if args.contains("steamwebhelper.exe") || args.contains("steamservice.exe") {
-                helpers.append(pid)
-                if args.contains("steamwebhelper.exe"), !args.contains("--type=") { mainHelper = pid }  // the UI process
+            switch StoreProcess.role(of: String(parts[1])) {
+            case .game: gameRunning = true; games.append(pid)
+            case .background: client.append(pid)
+            case .ui(let steamMain): helpers.append(pid); if steamMain { mainHelper = pid }
+            case .other: break
             }
         }
         // Steam starts the game, so a game would inherit Steam's background band: lift it, once per pid.

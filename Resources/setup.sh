@@ -258,9 +258,16 @@ record_renderer() {
 # ponytail: a game of another bottle that runs from an external library still matches; check its
 # WINEPREFIX if that ever shows up.
 other_prefix_filter() {
-  local pid cwd own
+  local pid cwd own all line app
   own="$(cd -P "$PREFIX_ROOT" 2>/dev/null && pwd -P)" || own="$PREFIX_ROOT"  # lsof prints resolved paths
+  app="$(cd -P "$WRAPPER" 2>/dev/null && pwd -P)" || app="$WRAPPER"  # the Steam bottle may live on another drive
+  all="$(/usr/bin/pgrep -lf . 2>/dev/null)"
   for pid in "$@"; do
+    # pgrep -lf also shows Wine's environment, which names the bottle; lsof may time out. Never
+    # touch another WYNIX bottle (the Rockstar launcher of GTA V in the Epic bottle, 2026-11-25).
+    line="$(/usr/bin/awk -v p="$pid" '$1 == p { print; exit }' <<< "$all")"
+    [[ ( "$line" == *"Applications/Sikarugir/"* || "$line" == *"Steamy Bottles/"* ) \
+      && "$line" != *"Applications/Sikarugir/Steam.app/"* && "$line" != *"$app/"* ]] && continue
     cwd="$(/usr/sbin/lsof -a -d cwd -p "$pid" -Fn 2>/dev/null | /usr/bin/sed -n 's/^n//p')"
     [[ "$cwd" == */drive_c/* && "$cwd" != "$own"/* ]] && continue
     echo "$pid"

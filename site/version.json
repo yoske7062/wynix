@@ -1,1 +1,1 @@
-{"version":"0.28.4","build":32,"url":"https://wynix.app/api/dl","notes":"Getting started works with any store, not just Steam. Centered empty Games screen."}
+{"version":"0.28.5","build":33,"url":"https://wynix.app/api/dl","notes":"Epic installs work and its store window draws. Steam and Epic are never closed under you. Clearer settings text."}

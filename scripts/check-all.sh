@@ -7,6 +7,8 @@ step build env STEAMY_ADHOC=1 ./build.command
 step minos bash scripts/check-minos.sh
 step tests bash Tests/run.sh
 step relink bash Tests/engine_relink.sh
+step pure_helpers bash Tests/pure_helpers_check.sh
+step updater_pure bash Tests/updater_pure_check.sh
 step updater swift Tests/updater_check.swift
 step bottles bash Tests/bottles_check.sh
 step upscaler bash Tests/upscaler/run.sh
